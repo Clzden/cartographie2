@@ -1,187 +1,281 @@
-/* =====================================================================
- * Widget Grist – administration des structures (HTML/CSS/JS pur)
- * Prérequis : widget Custom lié à la table Structures, accès "Full".
- * ===================================================================== */
+/* Widget Grist : professionnalisation sportive en Hauts-de-France (accès « full ») */
+'use strict';
 
-/** Configuration : adapter les noms de tables / listes si besoin. */
+/** Configuration centralisée. Les colonnes sont reconnues par le début de leur nom. */
 const CONFIG = {
-  TABLE: 'Structures', TAGS: 'Tags', ETAPES: 'Etapes',
-  TYPES: ['Association', 'Ville', "Établissement d'enseignement", 'Club', 'Autre'],
+  /** Catégories d'acteurs : une table Grist par catégorie. */
+  TYPES: [
+    { table: 'Structures', label: 'Structures' },
+    { table: 'Liste_Clubs_Sportif', label: 'Clubs sportifs' },
+    { table: 'Liste_Federations_Sportives', label: 'Fédérations sportives' },
+    { table: 'Bases_nautiques', label: 'Bases nautiques' },
+    { table: 'Listes_EPLE', label: 'EPLE', resume: true },
+    { table: 'Liste_Autres_Acteurs', label: 'Autres acteurs' },
+  ],
+  FILTERS: [
+    ['dep', 'Département'], ['sport', 'Sport pratiqué'], ['type', 'Type de structure'],
+    ['public', 'Public cible'], ['saison', 'Saisonnalité'],
+  ],
   DEPTS: ['Aisne', 'Nord', 'Oise', 'Pas-de-Calais', 'Somme'],
-  GEO_URL: 'https://api-adresse.data.gouv.fr/search/',
-  MAP_CENTER: [50.3, 2.8], MAP_ZOOM: 8,
+  COLORS: ['#734495', '#2a9d8f', '#e76f51', '#3b82c4', '#c2410c', '#4d7c0f'],
+  TABS: [['accueil', 'Accueil'], ['parcours', 'Le Parcours'], ['annuaire', 'Annuaire'], ['carte', 'Carte'], ['formulaire', 'Formulaire']],
+  GEO_URL: 'https://data.geopf.fr/geocodage/search/',
+  CENTER: [50.0, 2.9], ZOOM: 8,
+  /** Ajouter une démarche = ajouter une entrée ici. Champ : [colonne, libellé, type, obligatoire]. */
+  FORMS: [
+    { label: 'Acteur', table: 'Propositions', geo: true, fields: [
+      ['Nom', 'Nom de la structure', 'text', true], ['Type', 'Type de structure', 'text', true],
+      ['Sport', 'Sport pratiqué'], ['Public_cible', 'Public cible'], ['Saisonnalite', 'Saisonnalité'],
+      ['Email', 'Email de contact', 'email', true], ['Telephone', 'Téléphone', 'tel'], ['Site_web', 'Site web', 'url'],
+      ['Adresse', 'Adresse', 'text', true], ['Code_postal', 'Code postal', 'text', true],
+      ['Commune', 'Commune', 'text', true], ['Departement', 'Département', 'dept', true]] },
+    { label: 'Stages', table: 'Offre_de_Stage', geo: true, fields: [
+      ['Structure', 'Structure d’accueil', 'text', true], ['Intitule', 'Intitulé du stage', 'text', true],
+      ['Periode_de_stage', 'Période de stage', 'text', true], ['Description', 'Missions', 'textarea'],
+      ['Email', 'Email de contact', 'email', true], ['Adresse', 'Adresse', 'text', true],
+      ['Code_postal', 'Code postal', 'text', true], ['Commune', 'Commune', 'text', true]] },
+  ],
 };
 
 /** État de l'application. */
-const S = { rows: [], tags: [], etapes: [], sel: null, map: null, layer: null };
+const S = { tab: 'accueil', kind: 'structures', form: 0, etapes: new Set(), f: {}, q: '',
+  data: { etapes: [], structures: [], dispositifs: [] }, map: null };
+CONFIG.FILTERS.forEach(([k]) => { S.f[k] = new Set(); });
 
-/* ----------------------------- Utilitaires ----------------------------- */
-
-/** Raccourci getElementById. @param {string} id @returns {HTMLElement} */
+/** @param {string} id @returns {HTMLElement} */
 const $ = (id) => document.getElementById(id);
-
 /** Échappe le HTML. @param {*} s @returns {string} */
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+/** Normalise un texte (accents, casse, ponctuation). @param {*} s @returns {string} */
+const norm = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+/** Convertit une valeur Grist (liste, référence, texte) en tableau. @param {*} v @returns {Array} */
+const list = (v) => (Array.isArray(v) ? (v[0] === 'L' ? v.slice(1) : v) : typeof v === 'string' ? v.split(/[,;]/).map((x) => x.trim()).filter(Boolean) : v ? [v] : []);
+/** Lit la première colonne dont le nom commence par un mot-clé. @param {Object} r @param {...string} keys @returns {*} */
+const col = (r, ...keys) => {
+  for (const key of keys) {
+    const k = Object.keys(r).find((n) => norm(n).startsWith(norm(key)));
+    if (k) return r[k] ?? '';
+  }
+  return '';
+};
 
-/** Extrait les ids d'une RefList Grist (['L', 1, 2] -> [1, 2]). @param {Array|null} v @returns {number[]} */
-const ids = (v) => (Array.isArray(v) ? v.slice(1) : []);
-
-/** Convertit une table Grist en colonnes vers un tableau de lignes. @param {Object} t @returns {Object[]} */
-const toRows = (t) => t.id.map((id, i) => Object.fromEntries(Object.keys(t).map((k) => [k, t[k][i]])));
-
-/** Retire les accents et met en minuscules (recherche tolérante). @param {string} s @returns {string} */
-const norm = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-
-/* ------------------------------ Données -------------------------------- */
-
-/** Recharge Structures, Tags et Etapes depuis Grist puis réaffiche tout. */
-async function load() {
-  const [s, t, e] = await Promise.all(
-    [CONFIG.TABLE, CONFIG.TAGS, CONFIG.ETAPES].map((n) => grist.docApi.fetchTable(n)));
-  S.rows = toRows(s); S.tags = toRows(t); S.etapes = toRows(e).sort((a, b) => (a.Ordre || 0) - (b.Ordre || 0));
-  fillFilters(); render();
-}
-
-/**
- * Géocode une adresse via l'API Adresse (data.gouv.fr).
- * @param {{Adresse:string, Code_postal:string, Ville:string}} r
- * @returns {Promise<{Latitude:number, Longitude:number}|null>} null si introuvable
- */
-async function geocode(r) {
-  const q = [r.Adresse, r.Code_postal, r.Ville].filter(Boolean).join(' ');
-  if (!q) return null;
+/** Lit une table Grist en lignes ; une table absente donne une liste vide. @param {string} name @returns {Promise<Object[]>} */
+async function rows(name) {
   try {
-    const res = await fetch(`${CONFIG.GEO_URL}?q=${encodeURIComponent(q)}&limit=1`);
-    const f = (await res.json()).features?.[0];
-    return f ? { Longitude: f.geometry.coordinates[0], Latitude: f.geometry.coordinates[1] } : null;
-  } catch { return null; }
+    const t = await grist.docApi.fetchTable(name);
+    return t.id.map((_, i) => Object.fromEntries(Object.keys(t).map((k) => [k, t[k][i]])));
+  } catch (e) { console.warn('Table non lue', name, e); return []; }
 }
 
-/**
- * Enregistre (création ou mise à jour) ; géocode si l'adresse a changé.
- * @param {number|null} id id de la ligne, null pour une création
- * @param {Object} vals valeurs du formulaire
- */
-async function save(id, vals) {
-  const old = S.rows.find((r) => r.id === id) || {};
-  const moved = ['Adresse', 'Code_postal', 'Ville'].some((k) => (old[k] || '') !== vals[k]);
-  if (moved || !old.Latitude) {
-    const geo = await geocode(vals);
-    Object.assign(vals, geo || { Latitude: null, Longitude: null });
-    $('msg').textContent = geo ? '' : 'Adresse introuvable : pas de point sur la carte.';
-  }
-  const action = id ? ['UpdateRecord', CONFIG.TABLE, id, vals] : ['AddRecord', CONFIG.TABLE, null, vals];
-  await grist.docApi.applyUserActions([action]);
-  await load();
+/** Charge et relie toutes les données, puis affiche (sans effacer un formulaire en cours). */
+async function load() {
+  const [et, di, co, ro, ...cats] = await Promise.all(
+    ['Etapes', 'Dispositifs', 'Contacts', 'Roles', ...CONFIG.TYPES.map((t) => t.table)].map(rows));
+  const etapes = et.sort((a, b) => a.Ordre - b.Ordre).map((e, i) => ({ id: e.id, nom: e.Nom, desc: e.Description, color: CONFIG.COLORS[i % 6] }));
+  const steps = (r) => list(col(r, 'etapes')).map((v) => etapes.find((e) => e.id === v || norm(e.nom) === norm(v))?.id).filter(Boolean);
+  const structures = cats.flatMap((lines, i) => lines.filter((r) => col(r, 'nom') && col(r, 'proposition') !== true).map((r) => {
+    const cat = CONFIG.TYPES[i];
+    return { uid: `${cat.table}:${r.id}`, id: r.id, cat, raw: r, nom: col(r, 'nom'), etapes: steps(r),
+      ville: col(r, 'commune', 'ville'), site: col(r, 'siteweb', 'site'), lat: parseFloat(col(r, 'latitude')), lng: parseFloat(col(r, 'longitude')),
+      dep: list(col(r, 'departement')), sport: list(col(r, 'sport', 'typedesport')), public: list(col(r, 'public')),
+      saison: list(col(r, 'saison')), type: list(col(r, 'type') || cat.label), links: [], contacts: [] };
+  }));
+  /* Contacts et Rôles référencent la table Structures ; les autres listes sont rapprochées par le nom. */
+  const main = new Map(structures.filter((s) => s.cat.table === 'Structures').map((s) => [s.id, norm(s.nom)]));
+  const named = (id) => structures.filter((s) => main.has(id) && norm(s.nom) === main.get(id));
+  co.forEach((c) => named(c.Structure).forEach((s) => s.contacts.push(c)));
+  const dispositifs = di.filter((r) => r.Nom).map((r) => ({ uid: `D:${r.id}`, id: r.id, raw: r, nom: r.Nom, etapes: steps(r),
+    site: r.Lien, public: list(r.Public), links: [], dispositif: true }));
+  ro.forEach((r) => {
+    const d = dispositifs.find((x) => x.id === r.Dispositif);
+    if (d) list(r.Structure).flatMap(named).forEach((s) => {
+      const role = list(r.Role).join(', ');
+      d.links.push({ item: s, role }); s.links.push({ item: d, role });
+    });
+  });
+  dispositifs.forEach((d) => ['dep', 'sport', 'type', 'saison'].forEach((k) => { d[k] = [...new Set(d.links.flatMap((l) => l.item[k]))]; }));
+  S.data = { etapes, structures, dispositifs };
+  if (S.tab !== 'formulaire' || !$('view').innerHTML) render();
 }
 
-/* ------------------------------- Filtres ------------------------------- */
+/** Applique filtres (OU dans un filtre, ET entre filtres), recherche et étapes. @param {Object[]} items @returns {Object[]} */
+const filtered = (items) => items.filter((x) =>
+  CONFIG.FILTERS.every(([k]) => !S.f[k].size || x[k].some((v) => S.f[k].has(v)))
+  && (S.tab !== 'annuaire' || norm(x.nom + (x.ville || '')).includes(norm(S.q)))
+  && (S.tab !== 'parcours' || [...S.etapes].every((e) => x.etapes.includes(e))));
 
-/** Remplit les listes de filtres (conserve la sélection courante). */
-function fillFilters() {
-  const opts = (id, label, items) => {
-    const el = $(id), cur = el.value;
-    el.innerHTML = `<option value="">${label}</option>` + items.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('');
-    el.value = cur;
+/** Composant unique : sélecteur et filtres multiples. @param {boolean} kinds affiche Structures/Dispositifs @param {Function} update */
+function filterBar(kinds, update) {
+  const host = $('filters');
+  const all = [...S.data.structures, ...S.data.dispositifs];
+  host.innerHTML = (kinds ? `<div class="bar seg">${['structures', 'dispositifs'].map((k) => `<button data-kind="${k}" aria-pressed="${S.kind === k}">${k[0].toUpperCase() + k.slice(1)}</button>`).join('')}</div>` : '')
+    + `<div class="bar">${CONFIG.FILTERS.map(([k, label]) => {
+      const values = [...new Set([...(k === 'dep' ? CONFIG.DEPTS : []), ...all.flatMap((x) => x[k])])].sort();
+      return `<details class="multi"><summary>${label} (<span>${S.f[k].size}</span>)</summary><div>${values.map((v) => `<label><input type="checkbox" data-f="${k}" value="${esc(v)}" ${S.f[k].has(v) ? 'checked' : ''}> ${esc(v)}</label>`).join('') || 'Aucune valeur'}</div></details>`;
+    }).join('')}<button class="step" style="--c:var(--main)" data-reset>Effacer les filtres</button></div>`;
+  host.onchange = (e) => {
+    const { f } = e.target.dataset;
+    if (!f) return;
+    S.f[f][e.target.checked ? 'add' : 'delete'](e.target.value);
+    e.target.closest('details').querySelector('span').textContent = S.f[f].size;
+    update();
   };
-  opts('f-type', 'Tous les types', CONFIG.TYPES.map((x) => [x, x]));
-  opts('f-dept', 'Tous les départements', CONFIG.DEPTS.map((x) => [x, x]));
-  opts('f-tag', 'Tous les tags', S.tags.map((t) => [t.id, `${t.Label} (${t.Type})`]));
-  opts('f-etape', 'Toutes les étapes', S.etapes.map((e) => [e.id, e.Nom]));
+  host.onclick = (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.kind) S.kind = b.dataset.kind; else Object.values(S.f).forEach((s) => s.clear());
+    render();
+  };
 }
 
-/** Applique les filtres. @returns {Object[]} structures filtrées */
-function filtered() {
-  const q = norm($('f-q').value), type = $('f-type').value, dept = $('f-dept').value;
-  const tag = +$('f-tag').value, etape = +$('f-etape').value, prop = $('f-prop').value;
-  return S.rows.filter((r) =>
-    (!q || norm([r.Nom, r.Ville, r.Email, r.Adresse].join(' ')).includes(q)) &&
-    (!type || r.Type === type) && (!dept || r.Departement === dept) &&
-    (!tag || ids(r.Tags).includes(tag)) && (!etape || ids(r.Etapes).includes(etape)) &&
-    (!prop || (prop === '1') === !!r.Proposition));
+/** @param {string} titre @param {string} texte @returns {string} bandeau */
+const hero = (titre, texte) => `<div class="hero"><span class="pill">Hauts-de-France</span><h1>${titre}</h1><p>${texte}</p></div>`;
+/** @param {number[]} ids @returns {string} pastilles d'étapes */
+const chips = (ids) => S.data.etapes.filter((e) => ids.includes(e.id)).map((e) => `<span class="chip" style="--c:${e.color}">${esc(e.nom)}</span>`).join('');
+/** Lien sûr (http/https uniquement). @param {string} url @returns {string} */
+const link = (url) => {
+  if (!url) return '';
+  const u = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+  return `<a href="${esc(u)}" target="_blank" rel="noopener">Visiter le site web</a>`;
+};
+/** Carte d'un élément ; les EPLE montrent une sélection d'informations. @param {Object} x @returns {string} */
+function card(x) {
+  const info = x.dispositif ? esc(x.raw.Description) : esc([x.ville, ...x.dep].filter(Boolean).join(', '));
+  const eple = x.cat?.resume ? `<p>${esc(col(x.raw, 'nomducontact', 'contact', 'email', 'telephone'))}</p>` : chips(x.etapes);
+  return `<article class="card"><h3>${esc(x.nom)}</h3><p>${info}</p>${eple}<p>${link(x.site)}</p><button class="btn" data-uid="${esc(x.uid)}">Voir la fiche</button></article>`;
+}
+/** @param {Object[]} items @returns {string} grille ou message vide */
+const grid = (items) => (items.length ? `<div class="grid">${items.map(card).join('')}</div>` : '<p>Aucun résultat. Retirez un filtre ou une étape.</p>');
+
+/** Ouvre la fiche complète d'un acteur ou d'un dispositif. @param {string} uid */
+function openFiche(uid) {
+  const x = [...S.data.structures, ...S.data.dispositifs].find((i) => i.uid === uid);
+  if (!x) return;
+  const fields = Object.entries(x.raw).filter(([k, v]) => !/^(id$|manualSort|gristHelper|etapes)/i.test(k) && v !== '' && v != null && !(Array.isArray(v) && v.length < 2));
+  $('fbody').innerHTML = `<h2 id="fiche-titre">${esc(x.nom)}</h2>${chips(x.etapes)}<p>${link(x.site)}</p>
+    <dl>${fields.map(([k, v]) => `<dt>${esc(k.replace(/_/g, ' '))}</dt><dd>${esc(list(v).length > 1 && Array.isArray(v) ? list(v).join(', ') : v)}</dd>`).join('')}</dl>
+    ${x.contacts?.length ? `<h3>Contacts</h3>${x.contacts.map((c) => `<p>${esc([c.Prenom, c.Nom].join(' '))}, ${esc([c.Fonction, c.Email, c.Telephone].filter(Boolean).join(', '))}</p>`).join('')}` : ''}
+    ${x.links.length ? `<h3>${x.dispositif ? 'Structures liées' : 'Dispositifs liés'}</h3>${x.links.map((l) => `<p>${esc(l.role)} : <button class="step" style="--c:var(--main)" data-uid="${esc(l.item.uid)}">${esc(l.item.nom)}</button></p>`).join('')}` : ''}`;
+  if (!$('fiche').open) $('fiche').showModal();
 }
 
-/* ------------------------------ Affichage ------------------------------ */
-
-/** Réaffiche la liste et la carte selon les filtres. */
-function render() {
-  const rows = filtered();
-  $('count').textContent = `${rows.length} structure(s) sur ${S.rows.length}`;
-  $('list').innerHTML = rows.map((r) => `
-    <li data-id="${r.id}" class="${r.id === S.sel ? 'on' : ''}">
-      <strong>${esc(r.Nom) || '(sans nom)'}</strong> ${r.Proposition ? '<span class="badge">à valider</span>' : ''}
-      <small>${esc(r.Type)} · ${esc(r.Ville)} ${esc(r.Departement)}</small></li>`).join('');
-  renderMap(rows);
-}
-
-/** Dessine un marqueur par structure géolocalisée. @param {Object[]} rows */
-function renderMap(rows) {
-  if (!S.map) {
-    S.map = L.map('map').setView(CONFIG.MAP_CENTER, CONFIG.MAP_ZOOM);
+/** Vues : chacune remplit la zone principale. */
+const VIEWS = {
+  /** Accueil. @param {HTMLElement} v */
+  accueil(v) {
+    const { etapes, structures, dispositifs } = S.data;
+    const n = (l, id) => l.filter((x) => x.etapes.includes(id)).length;
+    v.innerHTML = hero('Cartographie des acteurs et des dispositifs', `${structures.length} structures et ${dispositifs.length} dispositifs, classés selon le parcours : découvrir, pratiquer, s'orienter, se former, s'insérer, développer les territoires.`)
+      + `<h2>Explorez le parcours, étape par étape</h2><div class="grid">${etapes.map((e, i) => `<button class="card" data-go="${e.id}"><span class="num" style="background:${e.color}">${i + 1}</span><h3>${esc(e.nom)}</h3><p>${esc(e.desc)}</p><p>${n(structures, e.id)} structure(s), ${n(dispositifs, e.id)} dispositif(s)</p></button>`).join('')}</div>`;
+  },
+  /** Le Parcours. @param {HTMLElement} v */
+  parcours(v) {
+    v.innerHTML = hero('Le parcours', 'Sélectionnez une ou plusieurs étapes : seuls les éléments présents sur toutes ces étapes s’affichent.')
+      + `<div id="filters"></div><div class="bar">${S.data.etapes.map((e, i) => `<button class="step" style="--c:${e.color}" data-step="${e.id}" aria-pressed="${S.etapes.has(e.id)}">${i + 1}. ${esc(e.nom)}</button>`).join('')}</div><div id="res" aria-live="polite"></div>`;
+    const update = () => { const l = filtered(S.data[S.kind]); $('res').innerHTML = `<h2>${l.length} résultat(s)</h2>${grid(l)}`; };
+    filterBar(true, update); update();
+  },
+  /** Annuaire, groupé par catégorie d'acteur. @param {HTMLElement} v */
+  annuaire(v) {
+    v.innerHTML = hero('Annuaire', 'Trouvez une structure ou un dispositif.') + `<div id="filters"></div><input type="search" id="q" aria-label="Rechercher par nom ou ville" placeholder="Rechercher un nom, une ville" value="${esc(S.q)}"><div id="res" aria-live="polite"></div>`;
+    const update = () => {
+      const l = filtered(S.data[S.kind]);
+      $('res').innerHTML = S.kind === 'dispositifs' ? `<h2>Dispositifs (${l.length})</h2>${grid(l)}`
+        : CONFIG.TYPES.map((t) => { const g = l.filter((x) => x.cat === t); return g.length ? `<h2>${t.label} (${g.length})</h2>${grid(g)}` : ''; }).join('') || grid([]);
+    };
+    $('q').oninput = (e) => { S.q = e.target.value; update(); };
+    filterBar(true, update); update();
+  },
+  /** Carte des structures. @param {HTMLElement} v */
+  carte(v) {
+    v.innerHTML = hero('Carte des acteurs', 'Cliquez sur un marqueur pour ouvrir la fiche.') + '<div id="filters"></div><p id="count" aria-live="polite"></p><div id="map"></div>';
+    S.map = L.map('map').setView(CONFIG.CENTER, CONFIG.ZOOM);
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(S.map);
+    const layer = L.layerGroup().addTo(S.map);
+    const update = () => {
+      layer.clearLayers();
+      const all = filtered(S.data.structures);
+      const pts = all.filter((s) => s.lat && s.lng);
+      pts.forEach((s) => L.marker([s.lat, s.lng], { title: s.nom, alt: s.nom }).on('click', () => openFiche(s.uid)).addTo(layer));
+      if (pts.length) S.map.fitBounds(pts.map((s) => [s.lat, s.lng]), { maxZoom: 13, padding: [30, 30] });
+      $('count').textContent = `${pts.length} structure(s) sur la carte, ${all.length - pts.length} sans position.`;
+    };
+    filterBar(false, update); update();
+  },
+  /** Formulaires publics générés depuis CONFIG.FORMS. @param {HTMLElement} v */
+  formulaire(v) {
+    const form = CONFIG.FORMS[S.form];
+    const input = ([k, label, type = 'text', req]) => {
+      const a = `name="${k}" ${req ? 'required' : ''}`;
+      const el = type === 'textarea' ? `<textarea ${a} rows="4"></textarea>`
+        : type === 'dept' ? `<select ${a}><option value="">Choisir</option>${CONFIG.DEPTS.map((d) => `<option>${d}</option>`).join('')}</select>`
+          : `<input ${a} type="${type}">`;
+      return `<label>${label}${req ? ' (obligatoire)' : ''}${el}</label>`;
+    };
+    v.innerHTML = hero('Proposer une information', 'Votre proposition sera vérifiée avant publication.')
+      + `<div class="bar seg">${CONFIG.FORMS.map((f, i) => `<button data-form="${i}" aria-pressed="${i === S.form}">${f.label}</button>`).join('')}</div><form class="fields card">${form.fields.map(input).join('')}<button class="btn">Envoyer ma proposition</button><p role="status"></p></form>`;
+    v.querySelector('form').onsubmit = (e) => { e.preventDefault(); submit(e.target, form); };
+  },
+};
+
+/** Géocode une adresse. @param {Object} v valeurs saisies @returns {Promise<Object>} coordonnées, ou objet vide */
+async function geocode(v) {
+  try {
+    const q = encodeURIComponent([v.Adresse, v.Code_postal, v.Commune].filter(Boolean).join(' '));
+    const res = await fetch(`${CONFIG.GEO_URL}?q=${q}&limit=1`);
+    const c = (await res.json()).features?.[0]?.geometry.coordinates;
+    return c ? { Longitude: c[0], Latitude: c[1] } : {};
+  } catch { return {}; }
+}
+
+/** Crée une ligne « Proposition » dans la table du formulaire. @param {HTMLFormElement} el @param {Object} form */
+async function submit(el, form) {
+  const msg = el.querySelector('[role=status]');
+  const button = el.querySelector('.btn');
+  button.disabled = true;
+  msg.textContent = 'Envoi en cours…';
+  const vals = Object.fromEntries(new FormData(el));
+  if (form.geo) Object.assign(vals, await geocode(vals));
+  try {
+    await grist.docApi.applyUserActions([['AddRecord', form.table, null, { ...vals, Proposition: true }]]);
+    el.reset();
+    msg.textContent = 'Proposition envoyée. Elle est en attente de validation.';
+  } catch (e) {
+    console.error(e);
+    msg.textContent = 'La proposition n’a pas été enregistrée. Contactez l’administration du site.';
   }
-  if (S.layer) S.layer.remove();
-  S.layer = L.layerGroup().addTo(S.map);
-  const pts = rows.filter((r) => r.Latitude && r.Longitude);
-  pts.forEach((r) => L.marker([r.Latitude, r.Longitude]).addTo(S.layer)
-    .bindTooltip(r.Nom || '').on('click', () => openForm(r.id)));
-  if (pts.length) S.map.fitBounds(pts.map((r) => [r.Latitude, r.Longitude]), { maxZoom: 13, padding: [40, 40] });
+  button.disabled = false;
 }
 
-/** Génère un <select> (simple ou multiple). @returns {string} HTML */
-const select = (name, items, selected, multiple = false) =>
-  `<select name="${name}" ${multiple ? 'multiple' : ''}>${multiple ? '' : '<option value=""></option>'}` +
-  items.map(([v, t]) => `<option value="${esc(v)}" ${[].concat(selected).includes(v) ? 'selected' : ''}>${esc(t)}</option>`).join('') + '</select>';
+/** Affiche la navigation et la vue courante. */
+function render() {
+  if (S.map) { S.map.remove(); S.map = null; }
+  $('tabs').innerHTML = CONFIG.TABS.map(([k, l]) => `<button data-tab="${k}" ${S.tab === k ? 'aria-current="page"' : ''}>${l}</button>`).join('');
+  VIEWS[S.tab]($('view'));
+}
 
-/**
- * Ouvre le formulaire d'édition.
- * @param {number|null} id id de la structure, null pour une nouvelle
- */
-function openForm(id) {
-  S.sel = id;
-  const r = S.rows.find((x) => x.id === id) || {};
-  const txt = (k, label, type = 'text') => `<label>${label}<input name="${k}" type="${type}" value="${esc(r[k])}"></label>`;
-  const f = $('form'); f.hidden = false; f.dataset.id = id || '';
-  f.innerHTML = `
-    <h2>${id ? esc(r.Nom) : 'Nouvelle structure'}</h2>
-    ${txt('Nom', 'Nom')}
-    <label>Type${select('Type', CONFIG.TYPES.map((x) => [x, x]), r.Type)}</label>
-    ${txt('Email', 'Email', 'email')}${txt('Telephone', 'Téléphone', 'tel')}${txt('Site_web', 'Site web', 'url')}
-    ${txt('Adresse', 'Adresse')}${txt('Code_postal', 'Code postal')}${txt('Ville', 'Ville')}
-    <label>Département${select('Departement', CONFIG.DEPTS.map((x) => [x, x]), r.Departement)}</label>
-    <label>Étapes${select('Etapes', S.etapes.map((e) => [e.id, e.Nom]), ids(r.Etapes), true)}</label>
-    <label>Tags${select('Tags', S.tags.map((t) => [t.id, `${t.Label} (${t.Type})`]), ids(r.Tags), true)}</label>
-    <label class="check"><input name="Proposition" type="checkbox" ${r.Proposition ? 'checked' : ''}> Proposition externe à valider</label>
-    <p class="msg" id="msg">${r.Latitude ? `Position : ${r.Latitude.toFixed(4)}, ${r.Longitude.toFixed(4)}` : 'Position calculée à l\'enregistrement.'}</p>
-    <div class="actions"><button type="submit">Enregistrer</button><button type="button" class="secondary" id="btn-close">Fermer</button></div>`;
-  $('btn-close').onclick = closeForm;
+/** Gère les clics délégués (navigation, étapes, fiches). @param {MouseEvent} e */
+function onClick(e) {
+  document.querySelectorAll('.multi[open]').forEach((d) => { if (!d.contains(e.target)) d.open = false; });
+  const b = e.target.closest('button');
+  if (!b) return;
+  const { tab, go, step, uid, form } = b.dataset;
+  if (uid) { openFiche(uid); return; }
+  if (tab) S.tab = tab;
+  else if (go) { S.tab = 'parcours'; S.etapes = new Set([+go]); }
+  else if (step) S.etapes[S.etapes.has(+step) ? 'delete' : 'add'](+step);
+  else if (form) S.form = +form;
+  else return;
   render();
+  (step ? document.querySelector(`[data-step="${step}"]`) : $('view')).focus();
 }
 
-/** Ferme le formulaire. */
-function closeForm() { $('form').hidden = true; S.sel = null; render(); }
-
-/** Lit le formulaire et le convertit en valeurs Grist (RefList -> ['L', ...]). @param {HTMLFormElement} f @returns {Object} */
-function readForm(f) {
-  const d = new FormData(f), v = {};
-  ['Nom', 'Type', 'Email', 'Telephone', 'Site_web', 'Adresse', 'Code_postal', 'Ville', 'Departement']
-    .forEach((k) => { v[k] = (d.get(k) || '').trim(); });
-  v.Proposition = f.elements.Proposition.checked;
-  v.Etapes = ['L', ...d.getAll('Etapes').map(Number)];
-  v.Tags = ['L', ...d.getAll('Tags').map(Number)];
-  return v;
-}
-
-/* ------------------------------ Démarrage ------------------------------ */
-
-/** Branche les événements et initialise la connexion à Grist. */
-function init() {
-  ['f-q', 'f-type', 'f-dept', 'f-tag', 'f-etape', 'f-prop'].forEach((id) => $(id).addEventListener('input', render));
-  $('btn-new').onclick = () => openForm(null);
-  $('list').onclick = (e) => { const li = e.target.closest('li'); if (li) openForm(+li.dataset.id); };
-  $('form').onsubmit = async (e) => { e.preventDefault(); await save(+e.target.dataset.id || null, readForm(e.target)); closeForm(); };
+document.addEventListener('click', onClick);
+if (window.parent === window) {
+  $('status').textContent = 'Ouvrez cette page comme widget personnalisé dans Grist pour afficher les données.';
+  render();
+} else {
   grist.ready({ requiredAccess: 'full' });
-  grist.onRecords(load); // recharge quand les données changent dans Grist
+  grist.onRecords(load);
+  load();
 }
-
-init();
